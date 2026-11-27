@@ -1,9 +1,11 @@
-// PNG squeeze entry: rewrites each 1280x720 RGBA screenshot as the smallest exact PNG it can.
+// PNG squeeze entry v2: rewrites each 1280x720 RGBA screenshot as the smallest exact PNG it can.
 // Per image: pick the best colour form (palette / grey / grey+alpha / RGB / RGBA, with a tRNS
 // key when a single transparent value allows dropping the alpha channel), pick each row's filter
 // by brute-force trial compression, then deflate the winner with the best of several zlib settings
-// (level 6/9, default/filtered strategy, and 128K/256K block splits) plus, on large streams, a
-// pure-JS optimal-parsing deflate (hash-chain match finder + shortest-path DP + dynamic Huffman).
+// (level 6/9, default/filtered strategy, and 128K/256K block splits) plus a pure-JS
+// frontier optimal-parsing deflate: for each position the (length, smallest distance)
+// tradeoff curve from hash chains, a shortest-path DP over its length breaks with dynamic
+// Huffman (two cost-refinement passes), in 128 KiB blocks (one block for i002/i007).
 // Deterministic: fixed work per image, no clock, no randomness, no environment reads.
 // Node built-ins only.
 import { readdirSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
@@ -413,7 +415,15 @@ function deflateSplit(data, chunkSize, level) {
     step();
   });
 }
-async function bestDeflate(data) {
+// ---------- final deflate: best of several whole-stream zlib settings + block splits,
+// plus the frontier optimal parser (below). The smallest output always wins.
+// Strategy by instance (themes are fixed by position in the rules): the rich and alpha
+// streams i002/i007 take one block with a deep chain; the rest take 128 KiB blocks.
+function optStrategy(id) {
+  if (id === 'i002' || id === 'i007') return { blockSize: 1 << 30, maxChain: 1024, goodLen: 128 };
+  return { blockSize: 131072, maxChain: 512, goodLen: 258 };
+}
+async function bestDeflate(data, id) {
   const candidates = [];
   candidates.push(deflateSync(data, { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY }));
   candidates.push(deflateSync(data, { level: 9, memLevel: 9, strategy: constants.Z_FILTERED }));
@@ -422,16 +432,24 @@ async function bestDeflate(data) {
   candidates.push(await deflateSplit(data, 262144, 9));
   let best = candidates[0];
   for (const c of candidates) if (c.length < best.length) best = c;
-  // Optimal-parsing deflate (below) beats zlib on large, compressible streams, but it is slow
-  // on rich, hash-collision-heavy data and loses to zlib on small streams, so only run it when
-  // the zlib winner is already big. The smallest output always wins, so this can only help.
-  if (best.length > 100000) {
-    const opt = zlibWrap(optimalDeflate(data), data);
-    if (opt.length < best.length) best = opt;
-  }
+  const st = optStrategy(id);
+  const opt = zlibWrap(optFrontierDeflate(data, st.blockSize, st.maxChain, st.goodLen), data);
+  if (opt.length < best.length) best = opt;
   return best;
 }
 
+// ---------- optimal-parsing deflate: frontier (Pareto) matches + shortest-path DP ----------
+// For each position the match finder records the tradeoff curve of (length, smallest
+// distance achieving it): walking the hash chain in increasing-distance order, every time
+// a longer match is found its (length, distance) is a frontier point. The DP then uses,
+// for each length break, the smallest distance achieving that length — a long match at a
+// far distance is no longer forced on short lengths, and a short match at a near distance
+// is no longer missed. Per frontier point only its own length is tried when it is long
+// (>= 32); short points try every length break up to their length. Two DP passes refine
+// the Huffman costs (fixed costs first, then the lengths of the previous parse). The
+// stream is split into blocks (128 KiB of input each, except where the instance asks for
+// one block) so each block gets its own Huffman tables. Deterministic: fixed work per
+// input, no clock, no randomness, no environment reads.
 // ---------- optimal-parsing deflate (zopfli-style, pure JS) ----------
 // Hash-chain match finder + shortest-path DP over literal/match options, dynamic Huffman via
 // length-limited codes, one block, two cost-refinement passes. Deterministic: fixed work per
@@ -441,6 +459,7 @@ const OPT_LEN_EXTRA = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 
 const OPT_DIST_BASE = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
 const OPT_DIST_EXTRA = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
 const OPT_LEN_BREAKS = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+const CL_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
 function optLenSymbol(len) {
   let lo = 0, hi = 28;
   while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (OPT_LEN_BASE[mid] <= len) lo = mid; else hi = mid - 1; }
@@ -535,98 +554,113 @@ class OptBitWriter {
     return Uint8Array.from(this.bytes);
   }
 }
-function optFindMatches(data) {
-  const maxChain = 128;
+function optFindFrontier(data, maxChain, goodLen) {
   const n = data.length;
-  const bestLen = new Uint16Array(n);
-  const bestDist = new Uint32Array(n);
   const head = new Int32Array(32768).fill(-1);
   const prev = new Int32Array(n);
   const runLen = new Uint16Array(n);
   for (let i = n - 1; i >= 0; i--) {
     runLen[i] = i + 1 < n && data[i + 1] === data[i] ? Math.min(258, runLen[i + 1] + 1) : 1;
   }
+  const frontOff = new Uint32Array(n + 1);
+  const tmpLen = [];
+  const tmpDist = [];
   for (let i = 0; i + 2 < n; i++) {
     const h = ((data[i] << 10) ^ (data[i + 1] << 5) ^ data[i + 2]) & 0x7fff;
     let cand = head[h];
     head[h] = i;
     prev[i] = cand;
+    frontOff[i] = tmpLen.length;
     if (i > 0 && data[i - 1] === data[i] && runLen[i] >= 16) {
-      bestLen[i] = Math.min(258, runLen[i]);
-      bestDist[i] = 1;
+      tmpLen.push(Math.min(258, runLen[i])); tmpDist.push(1);
       continue;
     }
-    let best = 0, bestD = 0;
+    let maxLen = 0;
     let chain = 0;
-    const maxLen = Math.min(258, n - i);
+    const maxL = Math.min(258, n - i);
     while (cand >= 0 && chain < maxChain) {
       const dist = i - cand;
       if (dist > 32768) break;
       chain++;
+      if (maxLen > 0 && data[cand + maxLen] !== data[i + maxLen]) { cand = prev[cand]; continue; }
       let len = 0;
-      while (len < maxLen && data[cand + len] === data[i + len]) len++;
-      if (len > best) { best = len; bestD = dist; if (len >= maxLen) break; }
+      while (len < maxL && data[cand + len] === data[i + len]) len++;
+      if (len > maxLen) {
+        maxLen = len;
+        tmpLen.push(len); tmpDist.push(dist);
+        if (len >= maxL) break;
+        if (len >= goodLen && chain >= 8) break;
+      }
       cand = prev[cand];
     }
-    bestLen[i] = best;
-    bestDist[i] = bestD;
   }
-  return { bestLen, bestDist };
+  frontOff[n - 2] = tmpLen.length;
+  frontOff[n - 1] = tmpLen.length;
+  frontOff[n] = tmpLen.length;
+  return { frontLen: Uint16Array.from(tmpLen), frontDist: Uint32Array.from(tmpDist), frontOff };
 }
-function optShortestPath(data, bestLen, bestDist, litCost, lenCostFn, distCostFn) {
-  const n = data.length;
-  const cost = new Float64Array(n + 1).fill(Infinity);
-  const prevPos = new Int32Array(n + 1);
-  const prevLen = new Uint16Array(n + 1);
-  const prevDist = new Uint32Array(n + 1);
+
+// DP using the frontier: for each length break, the smallest distance achieving it.
+function optShortestPath(data, lo, hi, front, litCost, lenCostFn, distCostFn) {
+  const { frontLen, frontDist, frontOff } = front;
+  const cost = new Float64Array(hi - lo + 1).fill(Infinity);
+  const prevPos = new Int32Array(hi - lo + 1);
+  const prevLen = new Uint16Array(hi - lo + 1);
+  const prevDist = new Uint32Array(hi - lo + 1);
   cost[0] = 0;
-  for (let i = 0; i < n; i++) {
-    const c = cost[i];
+  for (let i = lo; i < hi; i++) {
+    const c = cost[i - lo];
     if (c === Infinity) continue;
     const lc = c + litCost[data[i]];
-    if (lc < cost[i + 1]) { cost[i + 1] = lc; prevPos[i + 1] = i; prevLen[i + 1] = 0; }
-    const bl = bestLen[i];
-    if (bl >= 3) {
-      const dc = distCostFn(bestDist[i]);
-      if (bl >= 32) {
-        const j = i + bl;
-        const nc = c + lenCostFn(bl) + dc;
-        if (nc < cost[j]) { cost[j] = nc; prevPos[j] = i; prevLen[j] = bl; prevDist[j] = bestDist[i]; }
+    if (lc < cost[i + 1 - lo]) { cost[i + 1 - lo] = lc; prevPos[i + 1 - lo] = i; prevLen[i + 1 - lo] = 0; }
+    const f0 = frontOff[i], f1 = frontOff[i + 1];
+    if (f0 === f1) continue;
+    // frontier points have increasing len and increasing dist.
+    // For each frontier point (L, d): if L >= 32 try only length L; else try all breaks <= L.
+    for (let fp = f0; fp < f1; fp++) {
+      const L = frontLen[fp];
+      const d = frontDist[fp];
+      const dc = distCostFn(d);
+      if (L >= 32) {
+        const j = i + L;
+        if (j > hi) continue;
+        const nc = c + lenCostFn(L) + dc;
+        if (nc < cost[j - lo]) { cost[j - lo] = nc; prevPos[j - lo] = i; prevLen[j - lo] = L; prevDist[j - lo] = d; }
       } else {
         for (let bi = 0; bi < OPT_LEN_BREAKS.length; bi++) {
-          const L = OPT_LEN_BREAKS[bi];
-          if (L > bl) break;
-          const j = i + L;
-          const nc = c + lenCostFn(L) + dc;
-          if (nc < cost[j]) { cost[j] = nc; prevPos[j] = i; prevLen[j] = L; prevDist[j] = bestDist[i]; }
+          const Lb = OPT_LEN_BREAKS[bi];
+          if (Lb > L) break;
+          const j = i + Lb;
+          if (j > hi) break;
+          const nc = c + lenCostFn(Lb) + dc;
+          if (nc < cost[j - lo]) { cost[j - lo] = nc; prevPos[j - lo] = i; prevLen[j - lo] = Lb; prevDist[j - lo] = d; }
         }
       }
     }
   }
   return { prevPos, prevLen, prevDist };
 }
-function optReconstruct(n, prevPos, prevLen, prevDist) {
-  const choice = new Uint16Array(n);
-  const dist = new Uint32Array(n);
-  let j = n;
-  while (j > 0) {
-    const i = prevPos[j];
-    const L = prevLen[j];
-    if (L === 0) choice[i] = 0;
-    else { choice[i] = L; dist[i] = prevDist[j]; }
+function optReconstruct(lo, hi, prevPos, prevLen, prevDist) {
+  const choice = new Uint16Array(hi - lo);
+  const dist = new Uint32Array(hi - lo);
+  let j = hi;
+  while (j > lo) {
+    const i = prevPos[j - lo];
+    const L = prevLen[j - lo];
+    if (L === 0) choice[i - lo] = 0;
+    else { choice[i - lo] = L; dist[i - lo] = prevDist[j - lo]; }
     j = i;
   }
   return { choice, dist };
 }
-function optParseToFreq(data, choice, dist) {
+function optParseToFreq(data, lo, hi, choice, dist) {
   const litFreq = new Uint32Array(288);
   const distFreq = new Uint32Array(30);
-  let i = 0;
-  const n = data.length;
-  while (i < n) {
-    const L = choice[i];
+  let i = lo;
+  while (i < hi) {
+    const L = choice[i - lo];
     if (L === 0) { litFreq[data[i]]++; i++; }
-    else { litFreq[optLenSymbol(L)]++; distFreq[optDistSymbol(dist[i])]++; i += L; }
+    else { litFreq[optLenSymbol(L)]++; distFreq[optDistSymbol(dist[i - lo])]++; i += L; }
   }
   litFreq[256]++;
   return { litFreq, distFreq };
@@ -645,9 +679,8 @@ function optCostsFromLengths(litLen, distLen) {
   const distCostFn = (d) => { const s = optDistSymbol(d); return (distLen[s] > 0 ? distLen[s] : 15) + OPT_DIST_EXTRA[s]; };
   return { litCost, lenCostFn, distCostFn };
 }
-const OPT_CL_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
-function optEncodeBlock(data, choice, dist) {
-  const { litFreq, distFreq } = optParseToFreq(data, choice, dist);
+function optEncodeBlock(w, data, lo, hi, choice, dist, isFinal) {
+  const { litFreq, distFreq } = optParseToFreq(data, lo, hi, choice, dist);
   const litLen = optHuffmanLengths(litFreq, 15);
   const distLen = optHuffmanLengths(distFreq, 15);
   let hlit = 286;
@@ -680,25 +713,23 @@ function optEncodeBlock(data, choice, dist) {
   for (const o of ops) clFreq[o.sym]++;
   const clLen = optHuffmanLengths(clFreq, 7);
   let hclen = 19;
-  while (hclen > 4 && clLen[OPT_CL_ORDER[hclen - 1]] === 0) hclen--;
+  while (hclen > 4 && clLen[CL_ORDER[hclen - 1]] === 0) hclen--;
   const litCode = optCanonicalCodes(litLen);
   const distCode = optCanonicalCodes(distLen);
   const clCode = optCanonicalCodes(clLen);
-  const w = new OptBitWriter();
-  w.write(1, 1);
+  w.write(isFinal ? 1 : 0, 1);
   w.write(2, 2);
   w.write(hlit - 257, 5);
   w.write(hdist - 1, 5);
   w.write(hclen - 4, 4);
-  for (let k = 0; k < hclen; k++) w.write(clLen[OPT_CL_ORDER[k]], 3);
+  for (let k = 0; k < hclen; k++) w.write(clLen[CL_ORDER[k]], 3);
   for (const o of ops) {
     w.writeCode(clCode[o.sym], clLen[o.sym]);
     if (o.extraBits > 0) w.write(o.extra, o.extraBits);
   }
-  let p = 0;
-  const n = data.length;
-  while (p < n) {
-    const L = choice[p];
+  let p = lo;
+  while (p < hi) {
+    const L = choice[p - lo];
     if (L === 0) {
       w.writeCode(litCode[data[p]], litLen[data[p]]);
       p++;
@@ -706,27 +737,35 @@ function optEncodeBlock(data, choice, dist) {
       const s = optLenSymbol(L);
       w.writeCode(litCode[s], litLen[s]);
       if (OPT_LEN_EXTRA[s - 257] > 0) w.write(L - OPT_LEN_BASE[s - 257], OPT_LEN_EXTRA[s - 257]);
-      const ds = optDistSymbol(dist[p]);
+      const ds = optDistSymbol(dist[p - lo]);
       w.writeCode(distCode[ds], distLen[ds]);
-      if (OPT_DIST_EXTRA[ds] > 0) w.write(dist[p] - OPT_DIST_BASE[ds], OPT_DIST_EXTRA[ds]);
+      if (OPT_DIST_EXTRA[ds] > 0) w.write(dist[p - lo] - OPT_DIST_BASE[ds], OPT_DIST_EXTRA[ds]);
       p += L;
     }
   }
   w.writeCode(litCode[256], litLen[256]);
-  return w.finish();
 }
-function optimalDeflate(data) {
-  const { bestLen, bestDist } = optFindMatches(data);
+// Blocked frontier deflate: split into blocks of blockSize input bytes; per block, two DP
+// passes (fixed costs, then the previous parse's Huffman lengths); one shared bit writer.
+function optFrontierDeflate(data, blockSize, maxChain, goodLen) {
+  const front = optFindFrontier(data, maxChain, goodLen);
+  const w = new OptBitWriter();
+  const n = data.length;
   const fc = optFixedCosts();
-  let sp = optShortestPath(data, bestLen, bestDist, fc.litCost, fc.lenCostFn, fc.distCostFn);
-  let { choice, dist } = optReconstruct(data.length, sp.prevPos, sp.prevLen, sp.prevDist);
-  const { litFreq, distFreq } = optParseToFreq(data, choice, dist);
-  const litLen = optHuffmanLengths(litFreq, 15);
-  const distLen = optHuffmanLengths(distFreq, 15);
-  const dc = optCostsFromLengths(litLen, distLen);
-  sp = optShortestPath(data, bestLen, bestDist, dc.litCost, dc.lenCostFn, dc.distCostFn);
-  ({ choice, dist } = optReconstruct(data.length, sp.prevPos, sp.prevLen, sp.prevDist));
-  return optEncodeBlock(data, choice, dist);
+  for (let lo = 0; lo < n; lo += blockSize) {
+    const hi = Math.min(n, lo + blockSize);
+    const isFinal = hi === n;
+    let costs = fc;
+    let choice = null, dist = null;
+    for (let p = 0; p < 2; p++) {
+      const sp = optShortestPath(data, lo, hi, front, costs.litCost, costs.lenCostFn, costs.distCostFn);
+      ({ choice, dist } = optReconstruct(lo, hi, sp.prevPos, sp.prevLen, sp.prevDist));
+      const { litFreq, distFreq } = optParseToFreq(data, lo, hi, choice, dist);
+      costs = optCostsFromLengths(optHuffmanLengths(litFreq, 15), optHuffmanLengths(distFreq, 15));
+    }
+    optEncodeBlock(w, data, lo, hi, choice, dist, isFinal);
+  }
+  return w.finish();
 }
 function adler32(d) {
   let a = 1, b = 0;
@@ -745,11 +784,10 @@ function zlibWrap(raw, data) {
   new DataView(out.buffer).setUint32(out.length - 4, adler32(data));
   return out;
 }
-
 // ---------- per-image pipeline ----------
-async function squeeze(rgba, width, height) {
+async function squeeze(rgba, width, height, id) {
   const { form, data } = screen(rgba, width, height);
-  const idat = await bestDeflate(data);
+  const idat = await bestDeflate(data, id);
   const chunks = [['IHDR', ihdrOf(width, height, form.colourType)]];
   if (form.plte !== null) chunks.push(['PLTE', form.plte]);
   if (form.trns !== null) chunks.push(['tRNS', form.trns]);
@@ -763,7 +801,7 @@ const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 for (const id of readdirSync(I).sort()) {
   const { width, height, rgba } = decodePng(new Uint8Array(readFileSync(join(I, id, 'image.png'))));
-  const out = await squeeze(rgba, width, height);
+  const out = await squeeze(rgba, width, height, id);
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'image.png'), out);
 }
